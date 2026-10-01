@@ -1,5 +1,5 @@
 """
-submission/feedback.py -- THE REQUIRED COMPETITION ENTRYPOINT (v2).
+submission/feedback.py -- THE REQUIRED COMPETITION ENTRYPOINT (v3).
 
 Exposes exactly prepare(corpus_path), score_candidates(query,
 candidate_doc_ids, k) and relevance_model_feedback(query,
@@ -20,7 +20,18 @@ pseudo_relevant_doc_ids, then used to rerank candidate_doc_ids:
     RM3: P(w|θ') = RM3_LAMBDA * P_ML(w|Q) + (1 - RM3_LAMBDA) * P(w|R)
 Reranking: score(D) = Σ_w P(w|θ') log p(w|D)  (rank-equivalent to -KL).
 
-Settings chosen on dev data: see experiments/experiment.md (E4, E6, S2).
+v3 -- bigram document model, Jelinek-Mercer interpolated with the smoothed
+unigram model M_d^(1) (the two-stage model above):
+    P(w_i | w_{i-1}, M_d) = (1-BIGRAM_LAMBDA) P_MLE(w_i | w_{i-1}, d) + BIGRAM_LAMBDA P(w_i | M_d^(1))
+Used for the ordered original query only:
+    score_candidates:  score(D) = Σ_i log P(q_i | q_{i-1}, M_d)
+    RM3 rerank:        score(D) = RM3_LAMBDA/|Q| Σ_i log P(q_i | q_{i-1}, M_d)
+                                + (1-RM3_LAMBDA) Σ_w P(w|R) log p(w|D)
+(the query half of the RM3 cross-entropy is RM3_LAMBDA log P(Q|D)/|Q|; the
+expansion terms have no order and stay unigram). Doc bigrams are taken over
+the stopword-filtered stream, like the query. BIGRAM_LAMBDA = 1 gives v2.
+
+Settings chosen on dev data: see experiments/experiment.md (E4, E6, S2, E9, S3).
 """
 import math
 from collections import Counter
@@ -47,6 +58,9 @@ FB_DOCS: Optional[int] = None   # use only the first N seed docs (None = all)
 FB_TERMS = 50           # keep top-N expansion terms of P(w|R), renormalised
 REMOVE_STOPWORDS = True  # drop stopwords from the expansion vocabulary of P(w|R)
 QUERY_STOPWORDS = True   # also drop stopwords from the query itself
+
+# --- Bigram query model (v3) ---------------------------------------------------
+BIGRAM_LAMBDA = 0.98    # weight on the unigram backoff M_d^(1); 1.0 = v2 behaviour
 
 
 LOG_FLOOR = -50.0
@@ -78,6 +92,7 @@ class Stats:
         self.collection_length = 0
         self.doc_ids: List[str] = []
         self._cache: Dict[str, Counter] = {}
+        self._bigram_cache: Dict[Tuple[str, bool], Tuple[Counter, Counter]] = {}
 
     def add_document(self, doc_id: str, text: str) -> None:
         toks = self.tokenize(text)
@@ -91,6 +106,16 @@ class Stats:
         if doc_id not in self._cache:
             self._cache[doc_id] = Counter(self.tokenize(self.doc_texts[doc_id]))
         return self._cache[doc_id]
+
+    def doc_bigram_counts(self, doc_id: str, drop=None) -> Tuple[Counter, Counter]:
+        """(c(w_{i-1}, w_i, d), c(w, d)) over consecutive tokens of the doc
+        stream, with `drop` stopwords removed first when given."""
+        key = (doc_id, drop is not None)
+        if key not in self._bigram_cache:
+            text = self.doc_texts[doc_id]
+            toks = self.tokenize(text, drop=drop) if drop is not None else self.tokenize(text)
+            self._bigram_cache[key] = (Counter(zip(toks, toks[1:])), Counter(toks))
+        return self._bigram_cache[key]
 
     def collection_prob(self, term: str) -> float:
         if self.collection_length == 0:
@@ -134,10 +159,10 @@ def prepare(corpus_path: str) -> None:
 
 def score_candidates(query: str, candidate_doc_ids: List[str], k: int = 10) -> List[Tuple[str, float]]:
     _require_prepared()
-    query_model = query_ml_model(query)
-    if not query_model:
+    terms = query_terms(query)
+    if not terms:
         return []
-    return rank_by_model(query_model, candidate_doc_ids, k)
+    return _rank(lambda d: bigram_query_log_likelihood(terms, d), candidate_doc_ids, k)
 
 
 def relevance_model_feedback(
@@ -161,7 +186,7 @@ def relevance_model_feedback(
         model = estimate_rm2(query, seed)
     elif RM_MODE == "rm3":
         base = estimate_rm2(query, seed) if RM3_BASE == "rm2" else estimate_rm1(query, seed)
-        model = interpolate(query_model, base, RM3_LAMBDA)
+        return rank_by_bigram_rm3(query_terms(query), base, RM3_LAMBDA, candidate_doc_ids, k)
     else:
         raise ValueError(f"unknown RM_MODE {RM_MODE!r}")
 
@@ -196,6 +221,34 @@ def query_log_likelihood(query_terms: List[str], doc_id: str) -> float:
     """log P(Q|D) under the two-stage model (OOV terms skipped: they add the
     same constant to every document)."""
     return sum(doc_log_prob(t, doc_id) for t in query_terms if _STATS.collection_prob(t) > 0)
+
+
+def bigram_doc_log_prob(prev_term: Optional[str], term: str, doc_id: str) -> float:
+    """log P(term | prev_term, M_d); prev_term=None -> unigram M_d^(1) alone."""
+    p_uni = two_stage_prob(
+        _STATS.doc_term_counts(doc_id).get(term, 0),
+        _STATS.doc_lengths.get(doc_id, 0),
+        _STATS.collection_prob(term),
+    )
+    if prev_term is None:
+        return math.log(p_uni) if p_uni > 0 else LOG_FLOOR
+    bigrams, unigrams = _STATS.doc_bigram_counts(doc_id, _stoplist() if QUERY_STOPWORDS else None)
+    context_count = unigrams.get(prev_term, 0)
+    p_mle = bigrams.get((prev_term, term), 0) / context_count if context_count > 0 else 0.0
+    p = (1.0 - BIGRAM_LAMBDA) * p_mle + BIGRAM_LAMBDA * p_uni
+    return math.log(p) if p > 0 else LOG_FLOOR
+
+
+def bigram_query_log_likelihood(terms: List[str], doc_id: str) -> float:
+    """Σ_i log P(q_i | q_{i-1}, M_d); OOV terms are skipped and reset the context."""
+    total, prev = 0.0, None
+    for t in terms:
+        if _STATS.collection_prob(t) <= 0:
+            prev = None
+            continue
+        total += bigram_doc_log_prob(prev, t, doc_id)
+        prev = t
+    return total
 
 
 # ---------------------------------------------------------------------------
@@ -301,16 +354,32 @@ def _truncate_normalise(dist: Dict[str, float], n: Optional[int]) -> Dict[str, f
 # Reranking
 # ---------------------------------------------------------------------------
 def rank_by_model(model: Dict[str, float], candidate_doc_ids: List[str], k: int) -> List[Tuple[str, float]]:
-    """score(D) = Σ_w P(w|θ) log p(w|D)  (rank-equivalent to -KL(θ||D)).
-    Ties broken by doc_id for determinism; duplicates in the pool ignored."""
+    """score(D) = Σ_w P(w|θ) log p(w|D)  (rank-equivalent to -KL(θ||D))."""
     terms = [(w, p) for w, p in model.items() if _STATS.collection_prob(w) > 0]
+    return _rank(lambda d: sum(p * doc_log_prob(w, d) for w, p in terms), candidate_doc_ids, k)
+
+
+def rank_by_bigram_rm3(terms: List[str], rm: Dict[str, float], lam: float,
+                       candidate_doc_ids: List[str], k: int) -> List[Tuple[str, float]]:
+    """lam/|Q| Σ_i log P(q_i|q_{i-1},M_d) + (1-lam) Σ_w P(w|R) log p(w|D).
+    |Q| counts OOV terms too (as query_ml_model does), so BIGRAM_LAMBDA = 1
+    reproduces rank_by_model(interpolate(query_model, rm, lam))."""
+    if not terms:
+        return []
+    q_w = lam / len(terms)
+    rm_terms = [(w, (1.0 - lam) * p) for w, p in rm.items() if _STATS.collection_prob(w) > 0]
+    return _rank(lambda d: q_w * bigram_query_log_likelihood(terms, d)
+                 + sum(p * doc_log_prob(w, d) for w, p in rm_terms), candidate_doc_ids, k)
+
+
+def _rank(score_fn, candidate_doc_ids: List[str], k: int) -> List[Tuple[str, float]]:
+    """Score each unique in-corpus candidate; ties broken by doc_id."""
     scores: Dict[str, float] = {}
     for d in candidate_doc_ids:
         if d in scores or d not in _STATS.doc_lengths:
             continue
-        scores[d] = sum(p * doc_log_prob(w, d) for w, p in terms)
-    ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
-    return ranked[:k]
+        scores[d] = score_fn(d)
+    return sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))[:k]
 
 
 def _clean_seed(pseudo_relevant_doc_ids: List[str]) -> List[str]:
