@@ -1,5 +1,5 @@
 """
-submission/feedback.py -- THE REQUIRED COMPETITION ENTRYPOINT (v3).
+submission/feedback.py -- THE REQUIRED COMPETITION ENTRYPOINT (v4).
 
 Exposes exactly prepare(corpus_path), score_candidates(query,
 candidate_doc_ids, k) and relevance_model_feedback(query,
@@ -31,9 +31,23 @@ Used for the ordered original query only:
 expansion terms have no order and stay unigram). Doc bigrams are taken over
 the stopword-filtered stream, like the query. BIGRAM_LAMBDA = 1 gives v2.
 
-Settings chosen on dev data: see experiments/experiment.md (E4, E6, S2, E9, S3).
+v4 -- TopRM3-L seed-document weights (Chen et al., Math. Probl. Eng. 2022):
+RM1's P(D|Q) is replaced by a topic-based reliability P_T(D|F):
+    P(z|D)      LDA topic vectors of the feedback docs (collapsed Gibbs, fit per call)
+    TS(D)       = (1/3) Σ_{i=1..3} cos(P(z|D), P(z|D_i));  the top-3 docs get TS = 1
+    P_T(D|F)    = TS(D) / Σ_D' TS(D')
+    P_T(w|R)    ∝ Σ_D P(w|D) P_T(D|F)
+LDA: stopwords removed, vocabulary = terms in >= 2 feedback docs, K = 10,
+alpha = 0.1, beta = 0.01, up to 100 sweeps, RNG seeded by crc32 of the
+feedback doc ids (deterministic, call-order independent). Work is capped by
+token count (per-doc token cap, sweeps scaled to <= 300k token updates) so a
+call stays well inside the 5 s budget for long documents or large seed sets.
+
+Settings chosen on dev data: see experiments/experiment.md (E4, E6, S2, E9, S3, E10, S4).
 """
 import math
+import random
+import zlib
 from collections import Counter
 from typing import Dict, List, Optional, Tuple
 
@@ -61,6 +75,22 @@ QUERY_STOPWORDS = True   # also drop stopwords from the query itself
 
 # --- Bigram query model (v3) ---------------------------------------------------
 BIGRAM_LAMBDA = 0.98    # weight on the unigram backoff M_d^(1); 1.0 = v2 behaviour
+
+# --- TopRM3 feedback-doc weights (v4) -------------------------------------------
+TOP_K = 10              # LDA topics
+TOP_ITERS = 100         # Gibbs sweeps
+TOP_ALPHA = 0.1         # doc-topic Dirichlet
+TOP_BETA = 0.01         # topic-word Dirichlet
+TOP_ANCHORS = 3         # top-s feedback docs taken as relevant (paper: s = 3)
+# LDA work caps (deterministic, count-based; keep each call well under the 5 s budget
+# for long docs / large seed sets): each doc contributes its first
+# max(TOP_DOC_MIN, min(TOP_DOC_TOKENS, TOP_MAX_TOKENS // n)) in-vocab tokens, and
+# sweeps = max(TOP_MIN_ITERS, min(TOP_ITERS, TOP_MAX_UPDATES // total tokens)).
+TOP_DOC_TOKENS = 500
+TOP_DOC_MIN = 20
+TOP_MAX_TOKENS = 5000
+TOP_MAX_UPDATES = 300_000
+TOP_MIN_ITERS = 10
 
 
 LOG_FLOOR = -50.0
@@ -93,6 +123,7 @@ class Stats:
         self.doc_ids: List[str] = []
         self._cache: Dict[str, Counter] = {}
         self._bigram_cache: Dict[Tuple[str, bool], Tuple[Counter, Counter]] = {}
+        self._topic_cache: Dict[Tuple[str, ...], Dict[str, float]] = {}
 
     def add_document(self, doc_id: str, text: str) -> None:
         toks = self.tokenize(text)
@@ -284,6 +315,78 @@ def doc_posteriors(query: str, seed: List[str]) -> Dict[str, float]:
     return {d: v / z for d, v in unnorm.items()}
 
 
+def topic_doc_weights(seed: List[str]) -> Dict[str, float]:
+    """P_T(D|F), TopRM3-L (Chen et al. 2022, Eqs. 4-6); cached per ordered seed."""
+    key = tuple(seed)
+    if key not in _STATS._topic_cache:
+        n = len(seed)
+        vecs = _lda_vectors(seed)
+        s = min(TOP_ANCHORS, n)
+        ts = [1.0 if i < s else sum(_cos(vecs[i], vecs[j]) for j in range(s)) / s for i in range(n)]
+        z = sum(ts)
+        _STATS._topic_cache[key] = {d: t / z for d, t in zip(seed, ts)} if z > 0 else {d: 1.0 / n for d in seed}
+    return _STATS._topic_cache[key]
+
+
+def _cos(a: Dict[int, float], b: Dict[int, float]) -> float:
+    dot = sum(v * b.get(k, 0.0) for k, v in a.items())
+    na = math.sqrt(sum(v * v for v in a.values()))
+    nb = math.sqrt(sum(v * v for v in b.values()))
+    return dot / (na * nb) if na > 0 and nb > 0 else 0.0
+
+
+def _lda_vectors(seed: List[str]) -> List[Dict[int, float]]:
+    """P(z|D) per feedback doc: LDA on the feedback docs, collapsed Gibbs sampling."""
+    sw = _stoplist()
+    toks = [_STATS.tokenize(_STATS.doc_texts[d], drop=sw) for d in seed]
+    df = Counter(w for t in toks for w in set(t))
+    vocab = sorted(w for w, c in df.items() if c >= 2)
+    if not vocab:
+        return [{} for _ in seed]
+    idx = {w: i for i, w in enumerate(vocab)}
+    cap = max(TOP_DOC_MIN, min(TOP_DOC_TOKENS, TOP_MAX_TOKENS // len(seed)))
+    docs = [[idx[w] for w in t if w in idx][:cap] for t in toks]
+    total = sum(len(doc) for doc in docs)
+    sweeps = max(TOP_MIN_ITERS, min(TOP_ITERS, TOP_MAX_UPDATES // total)) if total else 0
+    n_topics, n_vocab, a, b = TOP_K, len(vocab), TOP_ALPHA, TOP_BETA
+    vb, topics = n_vocab * b, range(TOP_K)
+    rng = random.Random(zlib.crc32("\x1f".join(seed).encode("utf-8")))
+    ndk = [[0] * n_topics for _ in docs]
+    nkw = [[0] * n_vocab for _ in topics]
+    nk = [0] * n_topics
+    z = []
+    for d, doc in enumerate(docs):
+        zd = []
+        for w in doc:
+            k = rng.randrange(n_topics)
+            zd.append(k)
+            ndk[d][k] += 1
+            nkw[k][w] += 1
+            nk[k] += 1
+        z.append(zd)
+    for _ in range(sweeps):
+        for d, doc in enumerate(docs):
+            nd, zd = ndk[d], z[d]
+            for i, w in enumerate(doc):
+                k = zd[i]
+                nd[k] -= 1
+                nkw[k][w] -= 1
+                nk[k] -= 1
+                p = [(nd[j] + a) * (nkw[j][w] + b) / (nk[j] + vb) for j in topics]
+                r = rng.random() * sum(p)
+                acc = 0.0
+                for k in topics:
+                    acc += p[k]
+                    if r < acc:
+                        break
+                zd[i] = k
+                nd[k] += 1
+                nkw[k][w] += 1
+                nk[k] += 1
+    return [{k: (ndk[d][k] + a) / (len(doc) + n_topics * a) for k in topics}
+            for d, doc in enumerate(docs)]
+
+
 def _ml(term: str, doc_id: str) -> float:
     length = _STATS.doc_lengths.get(doc_id, 0)
     return _STATS.doc_term_counts(doc_id).get(term, 0) / length if length else 0.0
@@ -301,8 +404,8 @@ def _feedback_vocab(seed: List[str]) -> List[str]:
 
 
 def estimate_rm1(query: str, seed: List[str]) -> Dict[str, float]:
-    """RM1: P(w|R) ∝ Σ_D P_ML(w|D) P(D|Q)."""
-    post = doc_posteriors(query, seed)
+    """RM1 with TopRM3 doc weights: P(w|R) ∝ Σ_D P_ML(w|D) P_T(D|F)."""
+    post = topic_doc_weights(seed)
     rm = {}
     for w in _feedback_vocab(seed):
         rm[w] = sum(_ml(w, d) * post[d] for d in seed)
