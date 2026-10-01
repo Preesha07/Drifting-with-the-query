@@ -1,98 +1,143 @@
 """
-submission/feedback.py -- THE REQUIRED COMPETITION ENTRYPOINT.
+submission/feedback.py -- THE REQUIRED COMPETITION ENTRYPOINT (v2).
 
-The grading harness only ever imports and calls the three functions below.
-Their names and signatures are fixed by the assignment (Section 5,
-"Submission Interface & Conformance Checking") -- do not rename them,
-change their signatures, or move them out of this file.
+Exposes exactly prepare(corpus_path), score_candidates(query,
+candidate_doc_ids, k) and relevance_model_feedback(query,
+pseudo_relevant_doc_ids, candidate_doc_ids, k).
 
-    prepare(corpus_path: str) -> None
-        Called once, before anything else. Load the corpus and build
-        whatever collection-wide statistics your unigram LM and
-        relevance model need (see submission/lm_utils.py::CollectionStats
-        for why this is a cheap, one-time pass and does not require
-        building an index). No build/load process split this time --
-        grading is in-process, so it is fine to keep everything in
-        module-level state here and read it in the two functions below.
+Document model -- two-stage smoothing (Zhai & Lafferty, 2002):
+    p(w|d) = (1 - lam) * (c(w,d) + mu * p(w|C)) / (|d| + mu) + lam * p(w|C)
+    (lam = 0 -> Dirichlet, mu = 0 -> Jelinek-Mercer). v2: Dirichlet, mu = 250.
 
-    score_candidates(query: str, candidate_doc_ids: List[str], k: int = 10) -> List[Tuple[str, float]]
-        Rerank the PROVIDED candidate pool -- typically the top-100 from
-        an undisclosed reference retriever (assignment Section 6) -- using
-        your own unigram query-likelihood LM (Section 3.1). You are never
-        asked to rank the whole corpus; candidate_doc_ids is the entire
-        universe of documents you need to consider for this call. Return
-        up to k (doc_id, score) pairs, sorted by score descending, drawn
-        ONLY from candidate_doc_ids. This is graded directly as Track A.
+Tokenisation (submission/text_utils.py, ported from Assignment 1): Snowball
+stemming, hyphen-compound tokens (covid19, sarscov2), SMART stopwords
+removed from the query and from the expansion vocabulary.
 
-    relevance_model_feedback(query: str, pseudo_relevant_doc_ids: List[str], candidate_doc_ids: List[str], k: int = 10) -> List[Tuple[str, float]]
-        RM1/RM2/RM3-based reranking (Section 3.2). Two DIFFERENT lists
-        come in, doing two different jobs -- do not confuse them:
-          - pseudo_relevant_doc_ids: the (possibly noise-perturbed) seed
-            set used to ESTIMATE the relevance model. Supplied BY THE
-            HARNESS -- sometimes exactly your own score_candidates()
-            top-k', sometimes a version of that with a fraction swapped
-            for off-topic documents (query drift stress-testing;
-            assignment Section 7, Track C). You have no legitimate way to
-            tell which, and must not try to detect it -- see
-            docs/SUBMISSION_INTERFACE.md, "call-order independence".
-          - candidate_doc_ids: the pool to RERANK using your estimated
-            model -- typically the SAME candidate pool passed to
-            score_candidates() for this query, unperturbed. Your
-            returned doc_ids must come from this list, not from
-            pseudo_relevant_doc_ids and not from outside either list.
-        Return up to k (doc_id, score) pairs, sorted by score descending.
+Feedback (Lavrenko & Croft, 2001), estimated ONLY from
+pseudo_relevant_doc_ids, then used to rerank candidate_doc_ids:
+    RM1: P(w|R) ∝ Σ_D P(w|D) P(Q|D)
+    RM2: P(w|R) ∝ P(w) Π_q Σ_D P(q|D) P(D|w)
+    RM3: P(w|θ') = RM3_LAMBDA * P_ML(w|Q) + (1 - RM3_LAMBDA) * P(w|R)
+Reranking: score(D) = Σ_w P(w|θ') log p(w|D)  (rank-equivalent to -KL).
 
-This file ships with a trivial, fully-working baseline: score_candidates()
-does real Dirichlet-smoothed query-likelihood reranking of whatever
-candidate pool it's given (so it is not literally a no-op), and
-relevance_model_feedback() ignores pseudo_relevant_doc_ids entirely and
-just reranks candidate_doc_ids the same way score_candidates() would. It
-exercises the full interface correctly end-to-end from your first commit,
-including the harness's noise-injection stress test (it will score
-identically at every noise level, since it never looks at its seed input
--- which is itself a legitimate, if unambitious, point on the Track C
-"retention" axis: you cannot drift if you never expand). Replace the
-feedback logic; keep the same function shapes.
+Settings chosen on dev data: see experiments/experiment.md (E4, E6, S2).
 """
-import os
+import math
+from collections import Counter
 from typing import Dict, List, Optional, Tuple
 
 from submission.corpus_utils import load_corpus
-from submission.lm_utils import CollectionStats, dirichlet_smoothed_log_prob, tokenize
+from submission.text_utils import SMART_STOPWORDS, raw_tokens, stem
 
-# TODO(you): tune this. mu is the Dirichlet smoothing parameter (Section
-# 3.1) -- larger values smooth more aggressively toward the collection
-# model. There is no single "correct" value; it is a real design choice.
-DIRICHLET_MU = 1500.0
+# --- Tokenisation (read in prepare(); changing these requires prepare() again) --
+STEM = True              # Snowball/Porter2 stemming (A1)
+HYPHEN_JOIN = True       # extra "covid19"/"sarscov2" compound tokens (A1)
+INDEX_STOPWORDS = False  # drop stopwords from docs AND query at tokenisation (A1 style)
+STOPLIST = "smart"       # "small" (built-in) | "smart" (571-word SMART list, A1)
+
+# --- Document smoothing (two-stage) -----------------------------------------
+SMOOTH_MU = 250.0       # Dirichlet prior mass
+SMOOTH_LAMBDA = 0.0     # JM interpolation weight on p(w|C)
+
+# --- Relevance feedback ------------------------------------------------------
+RM_MODE = "rm3"         # "rm1" | "rm2" | "rm3"
+RM3_BASE = "rm1"        # which relevance model RM3 interpolates: "rm1" | "rm2"
+RM3_LAMBDA = 0.3        # weight on the original query model (1.0 = no feedback)
+FB_DOCS: Optional[int] = None   # use only the first N seed docs (None = all)
+FB_TERMS = 50           # keep top-N expansion terms of P(w|R), renormalised
+REMOVE_STOPWORDS = True  # drop stopwords from the expansion vocabulary of P(w|R)
+QUERY_STOPWORDS = True   # also drop stopwords from the query itself
+
+
+LOG_FLOOR = -50.0
+
+_STOPWORDS = frozenset("""
+a about above after again against all am an and any are as at be because been
+before being below between both but by can could did do does doing down during
+each few for from further had has have having he her here hers herself him
+himself his how i if in into is it its itself just me more most my myself no nor
+not now of off on once only or other our ours ourselves out over own same she
+should so some such than that the their theirs them themselves then there these
+they this those through to too under until up very was we were what when where
+which while who whom why will with would you your yours yourself yourselves also
+may might must shall et al using used use one two however within without among
+""".split())
+
+
+
+class Stats:
+    """Collection statistics under a configurable tokenizer (same attributes
+    as submission.lm_utils.CollectionStats; per-doc counts computed lazily)."""
+
+    def __init__(self, tokenize_fn, token_config) -> None:
+        self.tokenize = tokenize_fn
+        self.token_config = token_config
+        self.doc_texts: Dict[str, str] = {}
+        self.doc_lengths: Dict[str, int] = {}
+        self.collection_term_counts: Counter = Counter()
+        self.collection_length = 0
+        self.doc_ids: List[str] = []
+        self._cache: Dict[str, Counter] = {}
+
+    def add_document(self, doc_id: str, text: str) -> None:
+        toks = self.tokenize(text)
+        self.doc_texts[doc_id] = text
+        self.doc_lengths[doc_id] = len(toks)
+        self.collection_term_counts.update(toks)
+        self.collection_length += len(toks)
+        self.doc_ids.append(doc_id)
+
+    def doc_term_counts(self, doc_id: str) -> Counter:
+        if doc_id not in self._cache:
+            self._cache[doc_id] = Counter(self.tokenize(self.doc_texts[doc_id]))
+        return self._cache[doc_id]
+
+    def collection_prob(self, term: str) -> float:
+        if self.collection_length == 0:
+            return 0.0
+        return self.collection_term_counts.get(term, 0) / self.collection_length
+
+
+_STATS: Optional[Stats] = None
+
+
+def _stoplist() -> frozenset:
+    return SMART_STOPWORDS if STOPLIST == "smart" else _STOPWORDS
+
+
+def _token_config():
+    return (STEM, HYPHEN_JOIN, INDEX_STOPWORDS, STOPLIST if INDEX_STOPWORDS else None)
+
+
+def _make_tokenizer():
+    stem_on, hyphen, sw = STEM, HYPHEN_JOIN, (_stoplist() if INDEX_STOPWORDS else None)
+
+    def tokenize_fn(text: str, drop=sw) -> List[str]:
+        toks = raw_tokens(text, hyphen)
+        if drop:
+            toks = [t for t in toks if t not in drop]
+        if stem_on:
+            toks = [stem(t) for t in toks]
+        return toks
+    return tokenize_fn
+
 
 # ---------------------------------------------------------------------------
-# Module-level state. prepare() populates this; both retrieval functions
-# read it. No build/load process split this assignment (see module
-# docstring) -- unlike Assignment 1, it is fine for this to just live in
-# memory for the lifetime of the harness process.
+# Required interface
 # ---------------------------------------------------------------------------
-_STATS: Optional[CollectionStats] = None
-
-
 def prepare(corpus_path: str) -> None:
-    """Load the corpus and build collection-wide statistics. Called once,
-    before any score_candidates()/relevance_model_feedback() calls."""
     global _STATS
-    corpus = load_corpus(corpus_path)
-    _STATS = CollectionStats.from_corpus(corpus)
+    _STATS = Stats(_make_tokenizer(), _token_config())
+    for doc_id, text in load_corpus(corpus_path):
+        _STATS.add_document(doc_id, text)
 
 
 def score_candidates(query: str, candidate_doc_ids: List[str], k: int = 10) -> List[Tuple[str, float]]:
-    """Return up to k (doc_id, score) pairs from `candidate_doc_ids`,
-    best first, under a Dirichlet-smoothed unigram query-likelihood model
-    (Section 3.1)."""
-    if _STATS is None:
-        raise RuntimeError(
-            "score_candidates() called before prepare(); the harness "
-            "always calls prepare(corpus_path) before any retrieval "
-            "calls. If you're testing manually, do the same."
-        )
-    return _ql_rerank(query, candidate_doc_ids, k, _STATS)
+    _require_prepared()
+    query_model = query_ml_model(query)
+    if not query_model:
+        return []
+    return rank_by_model(query_model, candidate_doc_ids, k)
 
 
 def relevance_model_feedback(
@@ -101,49 +146,185 @@ def relevance_model_feedback(
     candidate_doc_ids: List[str],
     k: int = 10,
 ) -> List[Tuple[str, float]]:
-    """Return up to k (doc_id, score) pairs from `candidate_doc_ids`,
-    best first, using a relevance model estimated from
-    `pseudo_relevant_doc_ids` (Section 3.2). See the module docstring --
-    these are two different lists doing two different jobs.
-    """
-    if _STATS is None:
-        raise RuntimeError(
-            "relevance_model_feedback() called before prepare(); see "
-            "score_candidates()'s error for the same reason."
-        )
-
-    # TODO(you): replace this with real RM1 -> RM3 feedback, e.g.:
-    #
-    #   relevance_model = estimate_relevance_model(query, pseudo_relevant_doc_ids, _STATS)
-    #   interpolated = interpolate_with_query_model(relevance_model, query, lam=0.5)
-    #   return rank_by_relevance_model(interpolated, candidate_doc_ids, _STATS, k)
-    #
-    # The trivial baseline below ignores pseudo_relevant_doc_ids entirely
-    # and just reranks candidate_doc_ids with plain query-likelihood.
-    return _ql_rerank(query, candidate_doc_ids, k, _STATS)
-
-
-# ---------------------------------------------------------------------------
-# Trivial reference baseline internals -- DO NOT submit this as your final
-# entry. A real Dirichlet-smoothed QL reranker (not a stub), so it is a
-# legitimate Track A entry on its own; only the feedback layer is a no-op.
-# ---------------------------------------------------------------------------
-def _ql_rerank(query: str, doc_ids: List[str], k: int, stats: CollectionStats) -> List[Tuple[str, float]]:
-    query_terms = tokenize(query)
-    if not query_terms:
+    _require_prepared()
+    query_model = query_ml_model(query)
+    if not query_model:
         return []
 
-    scores: Dict[str, float] = {}
-    for doc_id in doc_ids:
-        doc_length = stats.doc_lengths.get(doc_id, 0)
-        term_counts = stats.doc_term_counts(doc_id)
-        log_prob = 0.0
-        for term in query_terms:
-            p_collection = stats.collection_prob(term)
-            log_prob += dirichlet_smoothed_log_prob(
-                term_counts.get(term, 0), doc_length, p_collection, DIRICHLET_MU
-            )
-        scores[doc_id] = log_prob
+    seed = _clean_seed(pseudo_relevant_doc_ids)
+    if not seed:
+        return rank_by_model(query_model, candidate_doc_ids, k)
 
-    ranked = sorted(scores.items(), key=lambda pair: pair[1], reverse=True)
+    if RM_MODE == "rm1":
+        model = estimate_rm1(query, seed)
+    elif RM_MODE == "rm2":
+        model = estimate_rm2(query, seed)
+    elif RM_MODE == "rm3":
+        base = estimate_rm2(query, seed) if RM3_BASE == "rm2" else estimate_rm1(query, seed)
+        model = interpolate(query_model, base, RM3_LAMBDA)
+    else:
+        raise ValueError(f"unknown RM_MODE {RM_MODE!r}")
+
+    if not model:
+        model = query_model
+    return rank_by_model(model, candidate_doc_ids, k)
+
+
+# ---------------------------------------------------------------------------
+# Document language model
+# ---------------------------------------------------------------------------
+def two_stage_prob(term_count: int, doc_length: int, p_collection: float,
+                   mu: float = None, lam: float = None) -> float:
+    """p(w|d) = (1-lam) * (c + mu*pC) / (|d| + mu) + lam * pC."""
+    mu = SMOOTH_MU if mu is None else mu
+    lam = SMOOTH_LAMBDA if lam is None else lam
+    denom = doc_length + mu
+    stage1 = (term_count + mu * p_collection) / denom if denom > 0 else 0.0
+    return (1.0 - lam) * stage1 + lam * p_collection
+
+
+def doc_log_prob(term: str, doc_id: str) -> float:
+    p = two_stage_prob(
+        _STATS.doc_term_counts(doc_id).get(term, 0),
+        _STATS.doc_lengths.get(doc_id, 0),
+        _STATS.collection_prob(term),
+    )
+    return math.log(p) if p > 0 else LOG_FLOOR
+
+
+def query_log_likelihood(query_terms: List[str], doc_id: str) -> float:
+    """log P(Q|D) under the two-stage model (OOV terms skipped: they add the
+    same constant to every document)."""
+    return sum(doc_log_prob(t, doc_id) for t in query_terms if _STATS.collection_prob(t) > 0)
+
+
+# ---------------------------------------------------------------------------
+# Query / relevance models
+# ---------------------------------------------------------------------------
+def query_terms(query: str) -> List[str]:
+    """Query tokens under the same tokenizer as the documents; QUERY_STOPWORDS
+    filters (before stemming) with the current STOPLIST."""
+    terms = _STATS.tokenize(query)
+    if QUERY_STOPWORDS:
+        kept = _STATS.tokenize(query, drop=_stoplist())
+        terms = kept or terms  # all-stopword query: fall back to unfiltered terms
+    return terms
+
+
+def query_ml_model(query: str) -> Dict[str, float]:
+    terms = query_terms(query)
+    if not terms:
+        return {}
+    counts: Dict[str, float] = {}
+    for t in terms:
+        counts[t] = counts.get(t, 0.0) + 1.0
+    return {t: c / len(terms) for t, c in counts.items()}
+
+
+def doc_posteriors(query: str, seed: List[str]) -> Dict[str, float]:
+    """P(D|Q) ∝ P(Q|D) (uniform document prior), normalised over the seed."""
+    q_terms = query_terms(query)
+    logs = {d: query_log_likelihood(q_terms, d) for d in seed}
+    top = max(logs.values())
+    unnorm = {d: math.exp(v - top) for d, v in logs.items()}
+    z = sum(unnorm.values())
+    return {d: v / z for d, v in unnorm.items()}
+
+
+def _ml(term: str, doc_id: str) -> float:
+    length = _STATS.doc_lengths.get(doc_id, 0)
+    return _STATS.doc_term_counts(doc_id).get(term, 0) / length if length else 0.0
+
+
+def _feedback_vocab(seed: List[str]) -> List[str]:
+    vocab = set()
+    for d in seed:
+        vocab.update(_STATS.doc_term_counts(d).keys())
+    if REMOVE_STOPWORDS:
+        sw = _stoplist()
+        sw_stemmed = {stem(w) for w in sw} if STEM else frozenset()
+        vocab = {w for w in vocab if w not in sw and w not in sw_stemmed}
+    return sorted(vocab)  # sorted, not set order: independent of PYTHONHASHSEED
+
+
+def estimate_rm1(query: str, seed: List[str]) -> Dict[str, float]:
+    """RM1: P(w|R) ∝ Σ_D P_ML(w|D) P(D|Q)."""
+    post = doc_posteriors(query, seed)
+    rm = {}
+    for w in _feedback_vocab(seed):
+        rm[w] = sum(_ml(w, d) * post[d] for d in seed)
+    return _truncate_normalise(rm, FB_TERMS)
+
+
+def estimate_rm2(query: str, seed: List[str]) -> Dict[str, float]:
+    """RM2: P(w|R) ∝ P(w) Π_q Σ_D P(q|D) P(D|w),
+    with P(D|w) = P(w|D) / Σ_D' P(w|D') (uniform P(D)) and P(w) = mean_D P(w|D).
+    P(q|D) uses the smoothed document model (else one missing q zeroes w)."""
+    q_terms = [t for t in query_terms(query) if _STATS.collection_prob(t) > 0]
+    if not q_terms:
+        return {}
+    p_q_d = {(q, d): math.exp(doc_log_prob(q, d)) for q in set(q_terms) for d in seed}
+    log_rm = {}
+    for w in _feedback_vocab(seed):
+        p_w_d = {d: _ml(w, d) for d in seed}
+        total = sum(p_w_d.values())
+        if total <= 0:
+            continue
+        log_score = math.log(total / len(seed))  # log P(w)
+        for q in q_terms:
+            s = sum(p_q_d[(q, d)] * p_w_d[d] / total for d in seed)
+            log_score += math.log(s) if s > 0 else LOG_FLOOR
+        log_rm[w] = log_score
+    if not log_rm:
+        return {}
+    top = max(log_rm.values())
+    return _truncate_normalise({w: math.exp(v - top) for w, v in log_rm.items()}, FB_TERMS)
+
+
+def interpolate(query_model: Dict[str, float], rm: Dict[str, float], lam: float) -> Dict[str, float]:
+    """RM3: lam * P_ML(w|Q) + (1 - lam) * P(w|R)."""
+    out = {w: lam * p for w, p in query_model.items()}
+    for w, p in rm.items():
+        out[w] = out.get(w, 0.0) + (1.0 - lam) * p
+    return out
+
+
+def _truncate_normalise(dist: Dict[str, float], n: Optional[int]) -> Dict[str, float]:
+    items = sorted(dist.items(), key=lambda kv: (-kv[1], kv[0]))
+    if n:
+        items = items[:n]
+    z = sum(p for _, p in items)
+    return {w: p / z for w, p in items} if z > 0 else {}
+
+
+# ---------------------------------------------------------------------------
+# Reranking
+# ---------------------------------------------------------------------------
+def rank_by_model(model: Dict[str, float], candidate_doc_ids: List[str], k: int) -> List[Tuple[str, float]]:
+    """score(D) = Σ_w P(w|θ) log p(w|D)  (rank-equivalent to -KL(θ||D)).
+    Ties broken by doc_id for determinism; duplicates in the pool ignored."""
+    terms = [(w, p) for w, p in model.items() if _STATS.collection_prob(w) > 0]
+    scores: Dict[str, float] = {}
+    for d in candidate_doc_ids:
+        if d in scores or d not in _STATS.doc_lengths:
+            continue
+        scores[d] = sum(p * doc_log_prob(w, d) for w, p in terms)
+    ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
     return ranked[:k]
+
+
+def _clean_seed(pseudo_relevant_doc_ids: List[str]) -> List[str]:
+    """Dedupe, drop doc_ids not in the corpus, apply FB_DOCS cut."""
+    seen, seed = set(), []
+    for d in pseudo_relevant_doc_ids:
+        if d not in seen and d in _STATS.doc_lengths:
+            seen.add(d)
+            seed.append(d)
+    return seed[:FB_DOCS] if FB_DOCS else seed
+
+
+def _require_prepared() -> None:
+    if _STATS is None:
+        raise RuntimeError("call prepare(corpus_path) before any retrieval call")
+    if _STATS.token_config != _token_config():
+        raise RuntimeError("tokenizer settings changed since prepare(); call prepare() again")

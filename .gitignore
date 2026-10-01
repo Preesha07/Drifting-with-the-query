@@ -5,3 +5,5 @@ runs/
 data/full/
 .DS_Store
 *.egg-info/
+experiments/
+data/ext/
