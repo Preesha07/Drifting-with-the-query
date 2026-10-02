@@ -20,10 +20,17 @@ from typing import List
 
 _ALNUM_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 _SHORT_NUM_RE = re.compile(r"[0-9]{1,2}")
+_DIGIT_RE = re.compile(r"[0-9]")
+_ALPHA_RE = re.compile(r"[a-z]")
 
 
-def raw_tokens(text: str, hyphen_join: bool = True) -> List[str]:
-    """Lowercased alnum tokens; with hyphen_join, also the A1 compound tokens."""
+def raw_tokens(text: str, hyphen_join: bool = True, compound: bool = False) -> List[str]:
+    """Lowercased alnum tokens; with hyphen_join, also the A1 compound tokens.
+
+    compound=True (v8, E17a): the whole span is joined when its LAST part has a
+    digit and the span has a letter ("sars-cov2" -> sarscov2, which the A1 rule
+    missed), and a pair is joined only when the left part has a letter (no "17"
+    from "1-7"). compound=False is the A1 tokenizer."""
     out: List[str] = []
     for span in _ALNUM_RE.findall(text.lower()):
         if "-" not in span:
@@ -32,6 +39,14 @@ def raw_tokens(text: str, hyphen_join: bool = True) -> List[str]:
         run = span.split("-")
         out.extend(run)
         if not hyphen_join:
+            continue
+        if compound:
+            if _DIGIT_RE.search(run[-1]) and _ALPHA_RE.search(span):
+                out.append("".join(run))
+            if len(run) > 2:
+                for i in range(1, len(run)):
+                    if _SHORT_NUM_RE.fullmatch(run[i]) and _ALPHA_RE.search(run[i - 1]):
+                        out.append(run[i - 1] + run[i])
             continue
         if _SHORT_NUM_RE.fullmatch(run[-1]):
             out.append("".join(run))

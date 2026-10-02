@@ -1,5 +1,5 @@
 """
-submission/feedback.py -- THE REQUIRED COMPETITION ENTRYPOINT (v5).
+submission/feedback.py -- THE REQUIRED COMPETITION ENTRYPOINT (v8).
 
 Exposes exactly prepare(corpus_path), score_candidates(query,
 candidate_doc_ids, k) and relevance_model_feedback(query,
@@ -31,16 +31,24 @@ Used for the ordered original query only:
 expansion terms have no order and stay unigram). Doc bigrams are taken over
 the stopword-filtered stream, like the query. BIGRAM_LAMBDA = 1 gives v2.
 
-v5 -- seed confidence from the query-only ranking of the candidate pool.
+v5/v7 -- seed confidence from the query-only ranking of the candidate pool.
 The pool is ranked by score_candidates' model; seed doc D (n = |seed|) gets
     r(D) = 1 if rank(D) <= n,  exp(-(rank(D) - n) / SEED_TAU) below that,  0 if not in the pool
 and the seed gets confidence c = mean_D r(D) (1 when the seed is the query's own top n).
     RM1 doc weights:  ∝ P(D|Q) · r(D)
     RM3 weight:       λ_eff = 1 - (1 - RM3_LAMBDA) · c^SEED_GAMMA
+v7 adds:
+    Fusion:           final = (1-f)·minmax(RM3 score) + f·minmax(first-pass score),
+                      f = SEED_FUSE · (1 - c)  (query-drift prevention, Zighelnic & Kurland 2008)
 The relevance model is still estimated from the seed docs only; the pool only sets
 how far they are trusted. A clean seed (c = 1) gives exactly v3's ranking.
 
-Settings chosen on dev data: see experiments/experiment.md (E4, E6, S2, E9, S3, E14a, S5).
+v8 = v7 with (E17-E18): a stricter seed filter SEED_TAU = 2 (a seed doc ranked 11th by
+the query-only scorer keeps 0.61 trust, 13th 0.22, 15th 0.08), RM3_LAMBDA = 0.6
+(more weight on the query; feedback does not pay on the held-out set), and
+TOK_COMPOUND ("sars-cov2" -> sarscov2; no "17" from "1-7").
+
+Settings chosen on dev data: see experiments/experiment.md (E4, E6, S2, E9, S3, E14a, S5, E14b, S7, E17a-d, E18).
 """
 import math
 from collections import Counter
@@ -54,6 +62,7 @@ STEM = True              # Snowball/Porter2 stemming (A1)
 HYPHEN_JOIN = True       # extra "covid19"/"sarscov2" compound tokens (A1)
 INDEX_STOPWORDS = False  # drop stopwords from docs AND query at tokenisation (A1 style)
 STOPLIST = "smart"       # "small" (built-in) | "smart" (571-word SMART list, A1)
+TOK_COMPOUND = True      # v8: "sars-cov2" -> sarscov2, no "1-7" -> 17 (text_utils.raw_tokens)
 
 # --- Document smoothing (two-stage) -----------------------------------------
 SMOOTH_MU = 250.0       # Dirichlet prior mass
@@ -62,7 +71,7 @@ SMOOTH_LAMBDA = 0.0     # JM interpolation weight on p(w|C)
 # --- Relevance feedback ------------------------------------------------------
 RM_MODE = "rm3"         # "rm1" | "rm2" | "rm3"
 RM3_BASE = "rm1"        # which relevance model RM3 interpolates: "rm1" | "rm2"
-RM3_LAMBDA = 0.3        # weight on the original query model (1.0 = no feedback)
+RM3_LAMBDA = 0.6        # weight on the original query model (1.0 = no feedback)
 FB_DOCS: Optional[int] = None   # use only the first N seed docs (None = all)
 FB_TERMS = 50           # keep top-N expansion terms of P(w|R), renormalised
 REMOVE_STOPWORDS = True  # drop stopwords from the expansion vocabulary of P(w|R)
@@ -73,8 +82,10 @@ BIGRAM_LAMBDA = 0.98    # weight on the unigram backoff M_d^(1); 1.0 = v2 behavi
 
 
 # v5 seed confidence (E14a)
-SEED_TAU = 20.0         # rank decay of r(D) below the top n
-SEED_GAMMA = 1.0        # λ_eff = 1 - (1 - RM3_LAMBDA) * c^SEED_GAMMA
+SEED_TAU = 2.0          # rank decay of r(D) below the top n (v8: 20 -> 2)
+SEED_DOCW = True        # RM1 doc weights × r(D)
+SEED_GAMMA = 1.0        # λ_eff = 1 - (1 - RM3_LAMBDA) * c^SEED_GAMMA (0 = off)
+SEED_FUSE = 1.0         # fusion weight f = SEED_FUSE * (1 - c) on the first-pass scores
 
 LOG_FLOOR = -50.0
 
@@ -144,14 +155,15 @@ def _stoplist() -> frozenset:
 
 
 def _token_config():
-    return (STEM, HYPHEN_JOIN, INDEX_STOPWORDS, STOPLIST if INDEX_STOPWORDS else None)
+    return (STEM, HYPHEN_JOIN, INDEX_STOPWORDS, STOPLIST if INDEX_STOPWORDS else None, TOK_COMPOUND)
 
 
 def _make_tokenizer():
     stem_on, hyphen, sw = STEM, HYPHEN_JOIN, (_stoplist() if INDEX_STOPWORDS else None)
+    compound = TOK_COMPOUND
 
     def tokenize_fn(text: str, drop=sw) -> List[str]:
-        toks = raw_tokens(text, hyphen)
+        toks = raw_tokens(text, hyphen, compound)
         if drop:
             toks = [t for t in toks if t not in drop]
         if stem_on:
@@ -195,21 +207,28 @@ def relevance_model_feedback(
 
     first_pass = dict(score_candidates(query, candidate_doc_ids, len(candidate_doc_ids)))
     rel, conf = seed_reliability(seed, first_pass)
-    lam = 1.0 - (1.0 - RM3_LAMBDA) * conf ** SEED_GAMMA
+    lam = RM3_LAMBDA
+    if SEED_GAMMA > 0:
+        lam = 1.0 - (1.0 - lam) * conf ** SEED_GAMMA
+    doc_rel = rel if SEED_DOCW else None
+    fuse = SEED_FUSE * (1.0 - conf)
+    depth = len(candidate_doc_ids) if fuse > 0 else k
 
     if RM_MODE == "rm1":
-        model = estimate_rm1(query, seed, rel)
+        model = estimate_rm1(query, seed, doc_rel)
     elif RM_MODE == "rm2":
         model = estimate_rm2(query, seed)
     elif RM_MODE == "rm3":
-        base = estimate_rm2(query, seed) if RM3_BASE == "rm2" else estimate_rm1(query, seed, rel)
-        return rank_by_bigram_rm3(query_terms(query), base, lam, candidate_doc_ids, k)
+        base = estimate_rm2(query, seed) if RM3_BASE == "rm2" else estimate_rm1(query, seed, doc_rel)
+        ranked = rank_by_bigram_rm3(query_terms(query), base, lam, candidate_doc_ids, depth)
+        return fuse_with_first_pass(ranked, first_pass, fuse, k) if fuse > 0 else ranked
     else:
         raise ValueError(f"unknown RM_MODE {RM_MODE!r}")
 
     if not model:
         model = query_model
-    return rank_by_model(model, candidate_doc_ids, k)
+    ranked = rank_by_model(model, candidate_doc_ids, depth)
+    return fuse_with_first_pass(ranked, first_pass, fuse, k) if fuse > 0 else ranked
 
 
 def seed_reliability(seed: List[str], first_pass: Dict[str, float]) -> Tuple[Dict[str, float], float]:
@@ -221,6 +240,21 @@ def seed_reliability(seed: List[str], first_pass: Dict[str, float]) -> Tuple[Dic
         r = rank.get(d)
         rel[d] = 0.0 if r is None else (1.0 if r <= n else math.exp(-(r - n) / SEED_TAU))
     return rel, sum(rel.values()) / n
+
+
+def _minmax(scores: Dict[str, float]) -> Dict[str, float]:
+    lo, hi = min(scores.values()), max(scores.values())
+    return {d: (s - lo) / (hi - lo) if hi > lo else 0.0 for d, s in scores.items()}
+
+
+def fuse_with_first_pass(ranked: List[Tuple[str, float]], first_pass: Dict[str, float],
+                         f: float, k: int) -> List[Tuple[str, float]]:
+    """(1-f)·minmax(feedback) + f·minmax(first pass) over the pool; ties by doc_id."""
+    if not ranked:
+        return ranked
+    fb_n, fp_n = _minmax(dict(ranked)), _minmax(first_pass)
+    fused = {d: (1.0 - f) * s + f * fp_n.get(d, 0.0) for d, s in fb_n.items()}
+    return sorted(fused.items(), key=lambda kv: (-kv[1], kv[0]))[:k]
 
 
 # ---------------------------------------------------------------------------
